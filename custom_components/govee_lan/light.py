@@ -136,6 +136,7 @@ class GoveeLanLight(LightEntity):
         self._model = model
         self._entry_id = entry_id
         self._last_poll: float = 0
+        self._last_command: float = 0
         self._consecutive_timeouts = 0
 
         ident = device_id.replace(":", "")
@@ -193,16 +194,20 @@ class GoveeLanLight(LightEntity):
             self._protocol.send_command(self._ip, "turn", {"value": 1})
 
         self._attr_is_on = True
+        self._last_command = time.monotonic()
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._protocol.send_command(self._ip, "turn", {"value": 0})
         self._attr_is_on = False
+        self._last_command = time.monotonic()
         self.async_write_ha_state()
 
     async def async_update(self) -> None:
         now = time.monotonic()
         if self._last_poll and (now - self._last_poll) < DEFAULT_POLL_INTERVAL:
+            return
+        if self._last_command and (now - self._last_command) < 3:
             return
         self._last_poll = now
 
