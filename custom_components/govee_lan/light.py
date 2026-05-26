@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import socket
+import threading
 import time
 from typing import Any
 
@@ -27,6 +28,7 @@ from .const import (
     CONF_DEVICE_MODEL,
     CONF_DEVICE_NAME,
     GOVEE_CMD_PORT,
+    GOVEE_SCAN_RESP_PORT,
     DEFAULT_POLL_INTERVAL,
     MIN_COLOR_TEMP_KELVIN,
     MAX_COLOR_TEMP_KELVIN,
@@ -35,51 +37,81 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
-class GoveeUdpClient:
-    """Handles UDP communication with a single Govee device."""
+class GoveeUdpListener:
+    """Shared UDP listener on port 4002 for all Govee device responses."""
 
-    def __init__(self, ip: str, port: int = GOVEE_CMD_PORT):
-        self._ip = ip
-        self._port = port
-        self._sock: socket.socket | None = None
+    _instance: GoveeUdpListener | None = None
+    _lock = threading.Lock()
 
-    @property
-    def ip(self) -> str:
-        return self._ip
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("0.0.0.0", GOVEE_SCAN_RESP_PORT))
+        self._sock.settimeout(0.5)
+        self._pending: dict[str, asyncio.Future] = {}
+        self._running = False
+        self._thread: threading.Thread | None = None
+        self._send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
-    @ip.setter
-    def ip(self, value: str) -> None:
-        self._ip = value
+    @classmethod
+    def get_instance(cls) -> GoveeUdpListener:
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
 
-    def _ensure_socket(self) -> socket.socket:
-        if self._sock is None:
-            self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._sock.settimeout(2)
-        return self._sock
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._thread.start()
 
-    def send_command(self, cmd: str, data: dict) -> dict | None:
+    def stop(self) -> None:
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=2)
+        self._sock.close()
+        self._send_sock.close()
+
+    def _listen_loop(self) -> None:
+        while self._running:
+            try:
+                data, addr = self._sock.recvfrom(4096)
+                ip = addr[0]
+                future = self._pending.get(ip)
+                if future and not future.done():
+                    try:
+                        resp = json.loads(data.decode())
+                        future.get_loop().call_soon_threadsafe(future.set_result, resp)
+                    except (json.JSONDecodeError, RuntimeError):
+                        pass
+            except socket.timeout:
+                continue
+            except OSError:
+                if self._running:
+                    _LOGGER.debug("Listener socket error, will retry")
+                    time.sleep(0.5)
+
+    def send_command(self, ip: str, cmd: str, data: dict) -> None:
         msg = json.dumps({"msg": {"cmd": cmd, "data": data}}).encode()
-        sock = self._ensure_socket()
         try:
-            sock.sendto(msg, (self._ip, self._port))
-            resp_data, _ = sock.recvfrom(4096)
-            return json.loads(resp_data.decode())
-        except (socket.timeout, OSError, json.JSONDecodeError) as exc:
-            _LOGGER.debug("UDP error for %s: %s", self._ip, exc)
-            return None
-
-    def send_command_no_response(self, cmd: str, data: dict) -> None:
-        msg = json.dumps({"msg": {"cmd": cmd, "data": data}}).encode()
-        sock = self._ensure_socket()
-        try:
-            sock.sendto(msg, (self._ip, self._port))
+            self._send_sock.sendto(msg, (ip, GOVEE_CMD_PORT))
         except OSError as exc:
-            _LOGGER.debug("UDP send error for %s: %s", self._ip, exc)
+            _LOGGER.debug("UDP send error for %s: %s", ip, exc)
 
-    def close(self) -> None:
-        if self._sock:
-            self._sock.close()
-            self._sock = None
+    async def send_and_receive(self, ip: str, cmd: str, data: dict) -> dict | None:
+        loop = asyncio.get_event_loop()
+        future: asyncio.Future[dict] = loop.create_future()
+        self._pending[ip] = future
+        try:
+            await loop.run_in_executor(None, self.send_command, ip, cmd, data)
+            return await asyncio.wait_for(future, timeout=3)
+        except asyncio.TimeoutError:
+            _LOGGER.debug("Timeout waiting for %s response from %s", cmd, ip)
+            return None
+        finally:
+            self._pending.pop(ip, None)
 
 
 async def async_setup_entry(
@@ -92,11 +124,12 @@ async def async_setup_entry(
     model = entry.data[CONF_DEVICE_MODEL]
     name = entry.data.get(CONF_DEVICE_NAME, f"Govee {model}")
 
-    client = GoveeUdpClient(ip)
-    entity = GoveeLanLight(client, device_id, model, name, entry.entry_id)
+    listener = GoveeUdpListener.get_instance()
+    listener.start()
 
-    hass.data[DOMAIN][entry.entry_id]["client"] = client
-    entry.async_on_unload(client.close)
+    entity = GoveeLanLight(listener, ip, device_id, model, name, entry.entry_id)
+
+    hass.data[DOMAIN][entry.entry_id]["listener"] = listener
 
     async_add_entities([entity])
 
@@ -112,13 +145,15 @@ class GoveeLanLight(LightEntity):
 
     def __init__(
         self,
-        client: GoveeUdpClient,
+        listener: GoveeUdpListener,
+        ip: str,
         device_id: str,
         model: str,
         name: str,
         entry_id: str,
     ) -> None:
-        self._client = client
+        self._listener = listener
+        self._ip = ip
         self._device_id = device_id
         self._model = model
         self._entry_id = entry_id
@@ -145,14 +180,10 @@ class GoveeLanLight(LightEntity):
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        loop = asyncio.get_event_loop()
-
         if ATTR_RGB_COLOR in kwargs:
             r, g, b = kwargs[ATTR_RGB_COLOR]
-            await loop.run_in_executor(
-                None,
-                self._client.send_command_no_response,
-                "colorwc",
+            self._listener.send_command(
+                self._ip, "colorwc",
                 {"color": {"r": r, "g": g, "b": b}, "colorTemInKelvin": 0},
             )
             self._attr_rgb_color = (r, g, b)
@@ -163,10 +194,8 @@ class GoveeLanLight(LightEntity):
                 min(kwargs[ATTR_COLOR_TEMP_KELVIN], MAX_COLOR_TEMP_KELVIN),
                 MIN_COLOR_TEMP_KELVIN,
             )
-            await loop.run_in_executor(
-                None,
-                self._client.send_command_no_response,
-                "colorwc",
+            self._listener.send_command(
+                self._ip, "colorwc",
                 {"color": {"r": 0, "g": 0, "b": 0}, "colorTemInKelvin": kelvin},
             )
             self._attr_color_temp_kelvin = kelvin
@@ -174,11 +203,8 @@ class GoveeLanLight(LightEntity):
 
         if ATTR_BRIGHTNESS in kwargs:
             brightness_pct = max(min(int(kwargs[ATTR_BRIGHTNESS] * 100 / 255), 100), 1)
-            await loop.run_in_executor(
-                None,
-                self._client.send_command_no_response,
-                "brightness",
-                {"value": brightness_pct},
+            self._listener.send_command(
+                self._ip, "brightness", {"value": brightness_pct},
             )
             self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
 
@@ -186,24 +212,13 @@ class GoveeLanLight(LightEntity):
             k in kwargs for k in (ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS)
         )
         if no_feature_kwargs:
-            await loop.run_in_executor(
-                None,
-                self._client.send_command_no_response,
-                "turn",
-                {"value": 1},
-            )
+            self._listener.send_command(self._ip, "turn", {"value": 1})
 
         self._attr_is_on = True
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(
-            None,
-            self._client.send_command_no_response,
-            "turn",
-            {"value": 0},
-        )
+        self._listener.send_command(self._ip, "turn", {"value": 0})
         self._attr_is_on = False
         self.async_write_ha_state()
 
@@ -213,12 +228,8 @@ class GoveeLanLight(LightEntity):
             return
         self._last_poll = now
 
-        loop = asyncio.get_event_loop()
-        resp = await loop.run_in_executor(
-            None,
-            self._client.send_command,
-            "devStatus",
-            {},
+        resp = await self._listener.send_and_receive(
+            self._ip, "devStatus", {},
         )
 
         if resp is None:
