@@ -86,8 +86,41 @@ def _scan_sync(target_ip: str | None = None) -> list[dict]:
     return devices
 
 
+class GoveeLanOptionsFlow(config_entries.OptionsFlow):
+    """Options flow for editing a Govee device's configuration."""
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        if user_input is not None:
+            new_data = dict(self.config_entry.data)
+            new_data[CONF_DEVICE_IP] = user_input[CONF_DEVICE_IP]
+            if user_input.get(CONF_DEVICE_NAME):
+                new_data[CONF_DEVICE_NAME] = user_input[CONF_DEVICE_NAME]
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data=new_data, title=new_data.get(CONF_DEVICE_NAME, self.config_entry.title),
+            )
+            await self.hass.config_entries.async_reload(self.config_entry.entry_id)
+            return self.async_create_entry(title="", data={})
+
+        current_ip = self.config_entry.data.get(CONF_DEVICE_IP, "")
+        current_name = self.config_entry.data.get(CONF_DEVICE_NAME, self.config_entry.title)
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(CONF_DEVICE_IP, default=current_ip): str,
+                vol.Optional(CONF_DEVICE_NAME, default=current_name): str,
+            }),
+        )
+
+
 class GoveeLanConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     VERSION = 2
+
+    @staticmethod
+    def async_get_options_flow(config_entry: config_entries.ConfigEntry) -> GoveeLanOptionsFlow:
+        return GoveeLanOptionsFlow()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None

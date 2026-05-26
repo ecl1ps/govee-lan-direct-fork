@@ -16,5 +16,16 @@
       "already_configured": "This device is already configured.",
       "no_devices_found": "No Govee devices found on the network."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Configure Govee Device",
+        "data": {
+          "ip": "Device IP Address",
+          "name": "Device Name"
+        }
+      }
+    }
   }
 }
