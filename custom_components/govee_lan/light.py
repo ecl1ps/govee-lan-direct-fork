@@ -11,9 +11,11 @@ from homeassistant import core
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ColorMode,
     LightEntity,
+    LightEntityFeature,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity import DeviceInfo
@@ -31,8 +33,18 @@ from .const import (
     MIN_COLOR_TEMP_KELVIN,
     MAX_COLOR_TEMP_KELVIN,
 )
+from .scenes import encode_scene, load_scene_catalog
 
 _LOGGER = logging.getLogger(__name__)
+
+_SCENE_CATALOG: dict[str, list[dict]] | None = None
+
+
+async def _get_scenes_for_model(hass: core.HomeAssistant, model: str) -> list[dict]:
+    global _SCENE_CATALOG
+    if _SCENE_CATALOG is None:
+        _SCENE_CATALOG = await hass.async_add_executor_job(load_scene_catalog)
+    return _SCENE_CATALOG.get(model, [])
 
 
 class GoveeProtocol(asyncio.DatagramProtocol):
@@ -62,6 +74,11 @@ class GoveeProtocol(asyncio.DatagramProtocol):
             return
         msg = json.dumps({"msg": {"cmd": cmd, "data": data}}).encode()
         self._transport.sendto(msg, (ip, GOVEE_CMD_PORT))
+
+    def send_raw(self, ip: str, msg: dict) -> None:
+        if self._transport is None:
+            return
+        self._transport.sendto(json.dumps(msg).encode(), (ip, GOVEE_CMD_PORT))
 
     async def send_and_receive(
         self, ip: str, cmd: str, data: dict, timeout: float = 3.0,
@@ -108,7 +125,8 @@ async def async_setup_entry(
     name = entry.data.get(CONF_DEVICE_NAME, f"Govee {model}")
 
     protocol = await _get_protocol(hass)
-    entity = GoveeLanLight(protocol, ip, device_id, model, name, entry.entry_id)
+    scenes = await _get_scenes_for_model(hass, model)
+    entity = GoveeLanLight(protocol, ip, device_id, model, name, entry.entry_id, scenes)
     async_add_entities([entity])
 
 
@@ -129,6 +147,7 @@ class GoveeLanLight(LightEntity):
         model: str,
         name: str,
         entry_id: str,
+        scenes: list[dict],
     ) -> None:
         self._protocol = protocol
         self._ip = ip
@@ -139,6 +158,8 @@ class GoveeLanLight(LightEntity):
         self._last_command: float = 0
         self._consecutive_timeouts = 0
 
+        self._scenes = {s["name"]: s for s in scenes}
+
         ident = device_id.replace(":", "")
         self._attr_unique_id = f"govee_lan_{model}_{ident}"
         self._attr_name = name
@@ -148,6 +169,14 @@ class GoveeLanLight(LightEntity):
         self._attr_color_temp_kelvin = 4000
         self._attr_color_mode = ColorMode.RGB
         self._attr_available = True
+        self._attr_effect = None
+
+        if scenes:
+            self._attr_supported_features = LightEntityFeature.EFFECT
+            self._attr_effect_list = sorted(self._scenes.keys())
+        else:
+            self._attr_supported_features = LightEntityFeature(0)
+            self._attr_effect_list = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -159,6 +188,21 @@ class GoveeLanLight(LightEntity):
         )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
+        if ATTR_EFFECT in kwargs:
+            effect_name = kwargs[ATTR_EFFECT]
+            scene = self._scenes.get(effect_name)
+            if scene:
+                packets = encode_scene(scene["code"], scene["param"])
+                self._protocol.send_raw(
+                    self._ip,
+                    {"msg": {"cmd": "ptReal", "data": {"command": packets}}},
+                )
+                self._attr_effect = effect_name
+                self._attr_is_on = True
+                self._last_command = time.monotonic()
+                self.async_write_ha_state()
+                return
+
         if ATTR_RGB_COLOR in kwargs:
             r, g, b = kwargs[ATTR_RGB_COLOR]
             self._protocol.send_command(
@@ -167,6 +211,7 @@ class GoveeLanLight(LightEntity):
             )
             self._attr_rgb_color = (r, g, b)
             self._attr_color_mode = ColorMode.RGB
+            self._attr_effect = None
 
         if ATTR_COLOR_TEMP_KELVIN in kwargs:
             kelvin = max(
@@ -179,6 +224,7 @@ class GoveeLanLight(LightEntity):
             )
             self._attr_color_temp_kelvin = kelvin
             self._attr_color_mode = ColorMode.COLOR_TEMP
+            self._attr_effect = None
 
         if ATTR_BRIGHTNESS in kwargs:
             brightness_pct = max(min(int(kwargs[ATTR_BRIGHTNESS] * 100 / 255), 100), 1)
@@ -188,7 +234,7 @@ class GoveeLanLight(LightEntity):
             self._attr_brightness = kwargs[ATTR_BRIGHTNESS]
 
         no_feature_kwargs = not any(
-            k in kwargs for k in (ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS)
+            k in kwargs for k in (ATTR_RGB_COLOR, ATTR_COLOR_TEMP_KELVIN, ATTR_BRIGHTNESS, ATTR_EFFECT)
         )
         if no_feature_kwargs:
             self._protocol.send_command(self._ip, "turn", {"value": 1})
@@ -200,6 +246,7 @@ class GoveeLanLight(LightEntity):
     async def async_turn_off(self, **kwargs: Any) -> None:
         self._protocol.send_command(self._ip, "turn", {"value": 0})
         self._attr_is_on = False
+        self._attr_effect = None
         self._last_command = time.monotonic()
         self.async_write_ha_state()
 
