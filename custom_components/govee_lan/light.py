@@ -64,7 +64,7 @@ class GoveeProtocol(asyncio.DatagramProtocol):
         self._transport.sendto(msg, (ip, GOVEE_CMD_PORT))
 
     async def send_and_receive(
-        self, ip: str, cmd: str, data: dict, timeout: float = 1.5,
+        self, ip: str, cmd: str, data: dict, timeout: float = 3.0,
     ) -> dict | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[dict] = loop.create_future()
@@ -217,7 +217,7 @@ class GoveeLanLight(LightEntity):
 
         if resp is None:
             self._consecutive_timeouts += 1
-            if self._consecutive_timeouts > 3:
+            if self._consecutive_timeouts > 6:
                 self._attr_available = False
             return
 
