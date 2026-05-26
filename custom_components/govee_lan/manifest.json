@@ -4,7 +4,7 @@
   "codeowners": [],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://gitlab.phospher.com/open-source/govee-lan-direct",
+  "documentation": "https://gitlab.phospher.com/brianmiller/govee-lan-direct",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "requirements": [],
