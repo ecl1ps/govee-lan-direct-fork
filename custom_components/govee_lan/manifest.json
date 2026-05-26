@@ -1,10 +1,10 @@
 {
   "domain": "govee_lan",
-  "name": "Govee LAN Control",
+  "name": "Govee Direct IP Control",
   "codeowners": [],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://gitlab.phospher.com",
+  "documentation": "https://gitlab.phospher.com/open-source/govee-lan-direct",
   "integration_type": "hub",
   "iot_class": "local_polling",
   "requirements": [],
