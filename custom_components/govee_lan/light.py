@@ -30,6 +30,8 @@ from .const import (
     GOVEE_CMD_PORT,
     GOVEE_SCAN_RESP_PORT,
     DEFAULT_POLL_INTERVAL,
+    POLL_ATTEMPTS,
+    POLL_TRY_TIMEOUT,
     MIN_COLOR_TEMP_KELVIN,
     MAX_COLOR_TEMP_KELVIN,
 )
@@ -48,16 +50,65 @@ async def _get_scenes_for_model(hass: core.HomeAssistant, model: str) -> list[di
 
 
 class GoveeProtocol(asyncio.DatagramProtocol):
-    """Async UDP protocol for Govee device communication."""
+    """Async UDP protocol for Govee device communication.
 
-    def __init__(self) -> None:
+    The devices live on different subnets/VLANs from HA, so every exchange is
+    routed *unicast*: HA sends from :4002 to device:4003, and the device replies
+    unicast back to HA:4002 (from a random high source port — so we match
+    replies by source IP, not port). Plain UDP has no retransmit, and a single
+    dropped reply across the routed path would otherwise count as a timeout;
+    send_and_receive retries a few times to absorb that loss (see flapping
+    history). This protocol also rebuilds its socket on connection_lost so a
+    transport that ever dies doesn't require a manual reload.
+    """
+
+    def __init__(self, hass: core.HomeAssistant) -> None:
+        self._hass = hass
         self._transport: asyncio.DatagramTransport | None = None
         self._pending: dict[str, asyncio.Future] = {}
+        self._closing = False
 
+    # -- lifecycle ---------------------------------------------------------
     def connection_made(self, transport: asyncio.DatagramTransport) -> None:
         self._transport = transport
 
+    def connection_lost(self, exc: Exception | None) -> None:
+        # The shared socket died (interface flap, etc.). Without this handler
+        # the dead transport stayed cached forever and only a reload fixed it.
+        self._transport = None
+        if self._closing:
+            return
+        _LOGGER.warning("Govee UDP socket lost (%s); reconnecting", exc)
+        self._hass.async_create_task(self._reconnect())
+
+    async def _reconnect(self) -> None:
+        loop = asyncio.get_running_loop()
+        delay = 2
+        while not self._closing and self._transport is None:
+            try:
+                # Reuse this same protocol instance so existing light entities
+                # keep working transparently once the new transport attaches.
+                await loop.create_datagram_endpoint(
+                    lambda: self,
+                    local_addr=("0.0.0.0", GOVEE_SCAN_RESP_PORT),
+                    reuse_port=True,
+                )
+                _LOGGER.info("Govee UDP socket reconnected")
+                return
+            except OSError as err:
+                _LOGGER.debug("Govee reconnect failed (%s); retry in %ss", err, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+
+    def close(self) -> None:
+        self._closing = True
+        if self._transport is not None:
+            self._transport.close()
+            self._transport = None
+
+    # -- io ----------------------------------------------------------------
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        # Match by source IP only: replies arrive from a random high port.
         ip = addr[0]
         future = self._pending.get(ip)
         if future and not future.done():
@@ -81,32 +132,44 @@ class GoveeProtocol(asyncio.DatagramProtocol):
         self._transport.sendto(json.dumps(msg).encode(), (ip, GOVEE_CMD_PORT))
 
     async def send_and_receive(
-        self, ip: str, cmd: str, data: dict, timeout: float = 3.0,
+        self,
+        ip: str,
+        cmd: str,
+        data: dict,
+        attempts: int = POLL_ATTEMPTS,
+        try_timeout: float = POLL_TRY_TIMEOUT,
     ) -> dict | None:
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[dict] = loop.create_future()
-        self._pending[ip] = future
-        try:
-            self.send_command(ip, cmd, data)
-            return await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError:
-            return None
-        finally:
-            self._pending.pop(ip, None)
+        """Send a request and await a reply, retransmitting on a lost datagram.
 
-    def close(self) -> None:
-        if self._transport:
-            self._transport.close()
+        Returns the first reply received across `attempts` tries, or None if all
+        time out. Retransmission is what keeps a single dropped UDP reply on the
+        routed cross-subnet path from flipping the device to unavailable.
+        """
+        if self._transport is None:
+            return None
+        loop = asyncio.get_running_loop()
+        for _ in range(attempts):
+            future: asyncio.Future[dict] = loop.create_future()
+            self._pending[ip] = future
+            try:
+                self.send_command(ip, cmd, data)
+                return await asyncio.wait_for(future, timeout=try_timeout)
+            except asyncio.TimeoutError:
+                continue
+            finally:
+                self._pending.pop(ip, None)
+        return None
 
 
 async def _get_protocol(hass: core.HomeAssistant) -> GoveeProtocol:
     """Get or create the shared GoveeProtocol instance."""
-    if "protocol" in hass.data.get(DOMAIN, {}):
-        return hass.data[DOMAIN]["protocol"]
+    existing = hass.data.get(DOMAIN, {}).get("protocol")
+    if existing is not None:
+        return existing
 
     loop = asyncio.get_running_loop()
     _, protocol = await loop.create_datagram_endpoint(
-        GoveeProtocol,
+        lambda: GoveeProtocol(hass),
         local_addr=("0.0.0.0", GOVEE_SCAN_RESP_PORT),
         reuse_port=True,
     )
